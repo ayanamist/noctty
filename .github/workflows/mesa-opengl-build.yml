@@ -1,0 +1,192 @@
+name: Mesa OpenGL build
+
+# Personal branch build. The Test workflow's "Windows Executable Build" job
+# compiles noctty but does not upload it, and a manual Test run also executes
+# the full suite. This job reuses that job's Zig 0.17.1 setup, builds
+# ReleaseFast, and publishes a new prerelease.
+#
+# The name is git describe --long against the newest plain
+# v<major>.<minor>.<patch> tag that is an ancestor of this commit, from this
+# fork and from amanthanvi/noctty: v1.4.100-2-g<12 hex>. The count is how many
+# commits this build is ahead of that tag. The executable is built with the
+# same text without the leading v. Creation fails if the tag already exists.
+# This stays off the versioned release workflow, which refuses to replace
+# published assets.
+on:
+  push:
+    branches:
+      - mesa-opengl-appdir
+  workflow_dispatch: {}
+
+concurrency:
+  group: mesa-opengl-release-version
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: Windows ReleaseFast
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Resolve the next version
+        id: version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ErrorActionPreference = 'Stop'
+          $head = $env:RELEASE_SHA
+          $repo = $env:GITHUB_REPOSITORY
+          $tags = @{}
+          foreach ($url in @(
+              'https://github.com/ayanamist/noctty.git',
+              'https://github.com/amanthanvi/noctty.git'
+            )) {
+            $lines = & git ls-remote --tags $url
+            if ($LASTEXITCODE -ne 0) { throw "git ls-remote $url failed: $LASTEXITCODE" }
+            foreach ($line in @($lines)) {
+              $line = $line.Trim()
+              if ($line -notmatch '^([0-9a-f]{40})\s+refs/tags/(v\d+\.\d+\.\d+)(\^\{\})?$') { continue }
+              $name = $Matches[2]
+              $sha = $Matches[1]
+              $peeled = $Matches[3] -eq '^{}'
+              if (-not $tags.ContainsKey($name)) {
+                $tags[$name] = [System.Collections.Generic.List[string]]::new()
+              }
+              if ($peeled) { $tags[$name].Insert(0, $sha) } else { $tags[$name].Add($sha) }
+            }
+          }
+          if ($tags.Count -eq 0) { throw 'No plain v<major>.<minor>.<patch> tag found.' }
+
+          $ordered = foreach ($name in $tags.Keys) {
+            if ($name -notmatch '^v(\d+)\.(\d+)\.(\d+)$') { continue }
+            [pscustomobject]@{
+              Name = $name
+              Major = [int]$Matches[1]
+              Minor = [int]$Matches[2]
+              Patch = [int]$Matches[3]
+            }
+          }
+          $ordered = @($ordered | Sort-Object Major, Minor, Patch -Descending)
+          $base = $null
+          $distance = $null
+          foreach ($candidate in $ordered) {
+            foreach ($sha in $tags[$candidate.Name]) {
+              $raw = & gh api "repos/$repo/compare/${sha}...$head"
+              if ($LASTEXITCODE -ne 0) { continue }
+              $cmp = $raw | ConvertFrom-Json
+              if ($cmp.status -eq 'ahead' -or $cmp.status -eq 'identical') {
+                $base = $candidate
+                $distance = [int]$cmp.ahead_by
+                break
+              }
+            }
+            if ($null -ne $base) { break }
+          }
+          if ($null -eq $base) { throw "No version tag is an ancestor of $head." }
+
+          # git describe --long: <tag>-<commits since tag>-g<abbreviated hash>.
+          # The plain upstream tag is left unused.
+          $version = '{0}.{1}.{2}-{3}-g{4}' -f $base.Major, $base.Minor, $base.Patch, $distance, $head.Substring(0, 12)
+          $tag = "v$version"
+          if ($version -notmatch '^\d+\.\d+\.\d+-\d+-g[0-9a-f]{12}$') { throw "Refusing version '$version'." }
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "previous=$($base.Name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Continuing $($base.Name) as $tag"
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+          use-cache: false
+
+      - name: Configure Zig package cache
+        shell: pwsh
+        run: '"ZIG_GLOBAL_CACHE_DIR=$env:GITHUB_WORKSPACE\.zig-global-cache" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append'
+
+      - name: Cache Zig dependency packages
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}\.zig-global-cache/p
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-${{ github.job }}-packages-v1-${{ hashFiles('build.zig.zon', 'pkg/**/build.zig.zon') }}
+
+      - name: Zig version
+        run: zig version
+
+      - name: Build executable
+        shell: pwsh
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          if ($version -notmatch '^\d+\.\d+\.\d+-\d+-g[0-9a-f]{12}$') {
+            throw "Refusing version '$version'."
+          }
+          # PowerShell splits an unquoted 1.4.100-… argument at the dots.
+          & zig build -Doptimize=ReleaseFast -Dcpu=baseline "-Dversion-string=$version" --summary all
+          if ($LASTEXITCODE -ne 0) { throw "zig build failed: $LASTEXITCODE" }
+
+      - name: Package the executable directory
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if ($env:RELEASE_VERSION -notmatch '^\d+\.\d+\.\d+-\d+-g[0-9a-f]{12}$') {
+            throw "Refusing version '$env:RELEASE_VERSION'."
+          }
+          if (-not (Test-Path -LiteralPath 'zig-out/bin/noctty.exe')) {
+            throw 'zig-out/bin/noctty.exe is missing.'
+          }
+          $zip = "noctty-$env:RELEASE_VERSION-windows-x64.zip"
+          if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip }
+          & tar -a -c -f $zip -C zig-out/bin .
+          if ($LASTEXITCODE -ne 0) { throw "packaging zig-out/bin failed: $LASTEXITCODE" }
+
+      - name: Upload noctty
+        uses: actions/upload-artifact@v7
+        with:
+          name: noctty-${{ steps.version.outputs.version }}-windows-x64
+          path: zig-out/bin/
+          retention-days: 14
+
+      - name: Publish a new prerelease
+        if: github.repository == 'ayanamist/noctty'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          PREVIOUS_TAG: ${{ steps.version.outputs.previous }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $repo = $env:GITHUB_REPOSITORY
+          $tag = $env:RELEASE_TAG
+          $sha = $env:RELEASE_SHA
+          if ($tag -notmatch '^v\d+\.\d+\.\d+-\d+-g[0-9a-f]{12}$') { throw "Refusing tag '$tag'." }
+          $zip = "noctty-$env:RELEASE_VERSION-windows-x64.zip"
+          $title = $tag
+          $notes = @(
+            "ReleaseFast Windows x64 build $tag, $env:PREVIOUS_TAG plus the commits after it."
+            ""
+            "Commit $sha."
+            ""
+            "opengl32.dll is loaded from the executable directory, then System32. Extract the zip and keep those files in one directory. A mesa-dist-win per-app deploy beside noctty.exe is used when its DLLs are present."
+          ) -join "`n"
+          $notesPath = Join-Path $env:RUNNER_TEMP 'mesa-opengl-release-notes.md'
+          [System.IO.File]::WriteAllText($notesPath, $notes)
+
+          & gh release view $tag --repo $repo --json id --jq .id
+          if ($LASTEXITCODE -eq 0) {
+            throw "Release $tag already exists. This workflow does not replace an existing release."
+          }
+          & gh release create $tag $zip --repo $repo --prerelease --target $sha --title $title --notes-file $notesPath
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed: $LASTEXITCODE" }
