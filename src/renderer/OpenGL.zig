@@ -314,8 +314,6 @@ fn prepareContext(getProcAddress: anytype) !void {
             minor = 1;
         }
     }
-    log.debug("loaded OpenGL {}.{}", .{ major, minor });
-
     // Need to check version before trying to enable it
     if (major < MIN_VERSION_MAJOR or
         (major == MIN_VERSION_MAJOR and minor < MIN_VERSION_MINOR))
@@ -334,6 +332,13 @@ fn prepareContext(getProcAddress: anytype) !void {
         );
         return error.OpenGLOutdated;
     }
+
+    log.info("loaded OpenGL {d}.{d} vendor={s} renderer={s}", .{
+        major,
+        minor,
+        startupGLString(gl.c.GL_VENDOR) orelse "",
+        startupGLString(gl.c.GL_RENDERER) orelse "",
+    });
 
     if (enable_gl_debug_output) {
         // Enable debug output for the context.

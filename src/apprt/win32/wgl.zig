@@ -1,5 +1,6 @@
 //! Lazy, process-lifetime OpenGL entry points. Importing this module does not
-//! load OpenGL; the first WGL call or core symbol lookup loads System32 only.
+//! load OpenGL. The first WGL call or core symbol lookup loads `opengl32.dll`
+//! from the executable's directory, then System32.
 const std = @import("std");
 const win32_sys = @import("sys.zig");
 const windows = std.os.windows;
@@ -59,12 +60,14 @@ fn Loader(comptime Backend: type) type {
             defer self.mutex.unlock(io);
             if (self.initialized.load(.monotonic)) return &self.api.?;
 
-            // Keep this reference for the process lifetime, as the original
-            // static import did. Never search the application directory/CWD.
+            // Process-lifetime, and before GDI loads opengl32.dll by name.
+            // The executable's directory is first, so a per-app Mesa deploy
+            // beside the exe is the module GDI binds. System32 is the fallback.
+            // The process working directory is not searched.
             const module = self.backend.loadLibraryExW(
                 std.unicode.utf8ToUtf16LeStringLiteral("opengl32.dll"),
                 null,
-                0x00000800, // LOAD_LIBRARY_SEARCH_SYSTEM32
+                0x00000200 | 0x00000800, // APPLICATION_DIR | SYSTEM32
             ) orelse return self.loadFailed(self.backend.getLastError());
             var api: Api = undefined;
             inline for (@typeInfo(Api).@"struct".field_names) |field_name| {
@@ -134,7 +137,7 @@ fn Loader(comptime Backend: type) type {
 
 var loader: Loader(NativeBackend) = .{};
 
-/// Pin System32 OpenGL before GDI's pixel-format APIs can load it by name.
+/// Pin OpenGL before GDI's pixel-format APIs can load it by name.
 pub fn ensureLoaded() bool {
     return loader.getApi() != null;
 }
@@ -163,7 +166,7 @@ pub fn wglMakeCurrent(hdc: types.HDC, hglrc: types.HGLRC) callconv(.winapi) type
     return loader.makeCurrent(hdc, hglrc);
 }
 
-/// Resolve OpenGL 1.1 exports from the same System32 module as WGL.
+/// Resolve OpenGL 1.1 exports from the same module as WGL.
 pub fn coreProcAddress(name: [*:0]const u8) ?*const anyopaque {
     return loader.coreProcAddress(name);
 }
@@ -274,7 +277,7 @@ test "WGL loader stays dormant until first WGL use and caches all six System32 e
     try std.testing.expectEqual(FakeBackend.context, fixture.createContext(FakeBackend.dc).?);
     try std.testing.expectEqual(@as(usize, 1), fixture.backend.loads);
     try std.testing.expectEqual(@as(usize, 6), fixture.backend.resolutions);
-    try std.testing.expectEqual(@as(u32, 0x800), fixture.backend.flags);
+    try std.testing.expectEqual(@as(u32, 0xA00), fixture.backend.flags);
     try std.testing.expect(fixture.backend.filename_ok);
     try std.testing.expect(fixture.backend.reserved_ok);
     try std.testing.expectEqual(@as(types.BOOL, 7), fixture.deleteContext(FakeBackend.context));
