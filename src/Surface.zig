@@ -2192,6 +2192,14 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
         },
 
         .set_mouse_shape => |shape| {
+            if (self.mouse.over_link) {
+                self.renderer_state.lockDemand();
+                defer self.renderer_state.unlockDemand();
+                if (!self.canHoverLinks()) {
+                    self.mouse.link_point = null;
+                    return self.clearLinkHover(true);
+                }
+            }
             log.debug("changing mouse shape: {}", .{shape});
             _ = try self.rt_app.performAction(
                 .{ .surface = self },
@@ -2889,6 +2897,33 @@ fn mouseModsChanged(current: input.Mods, incoming: input.Mods) bool {
     return !current.equal(incoming.binding());
 }
 
+/// A native control took the pointer. Clear the highlight without sending
+/// a synthetic motion report or changing a terminal selection.
+pub fn cancelLinkHover(self: *Surface) !void {
+    if (!self.mouse.over_link and self.mouse.link_point == null) return;
+    self.mouse.link_point = null;
+    self.renderer_state.lockDemand();
+    defer self.renderer_state.unlockDemand();
+    try self.clearLinkHover(self.mouse.over_link);
+}
+
+/// Refresh hover before dispatch, even if the key will be consumed.
+pub fn refreshLinkModifiers(self: *Surface, incoming: input.Mods) void {
+    const mods = self.config.key_remaps.apply(incoming);
+    if (!mouseModsChanged(self.mouse.mods, mods)) return;
+    self.modsChanged(mods);
+    self.refreshCurrentLink();
+}
+
+fn refreshCurrentLink(self: *Surface) void {
+    const pos = self.rt_surface.getCursorPos() catch return;
+    self.renderer_state.lockDemand();
+    defer self.renderer_state.unlockDemand();
+    self.mouseRefreshLinks(pos, self.posToViewport(pos.x, pos.y), self.mouse.over_link) catch |err| {
+        log.warn("failed to refresh links err={}", .{err});
+    };
+}
+
 /// Call this whenever the mouse moves or mods changed. The time
 /// at which this is called may matter for the correctness of other
 /// mouse events (see cursorPosCallback) but this is shared logic
@@ -2899,8 +2934,14 @@ fn mouseRefreshLinks(
     pos_vp: terminal.point.Coordinate,
     over_link: bool,
 ) !void {
-    // If the position is outside our viewport, do nothing
-    if (pos.x < 0 or pos.y < 0) return;
+    if (pos.x < 0 or pos.y < 0 or
+        pos.x >= @as(f32, @floatFromInt(self.size.screen.width)) or
+        pos.y >= @as(f32, @floatFromInt(self.size.screen.height)) or
+        !self.canHoverLinks())
+    {
+        self.mouse.link_point = null;
+        return self.clearLinkHover(over_link);
+    }
 
     // Update the last point that we checked for links so we don't
     // recheck if the mouse moves some pixels to the same point.
@@ -2981,32 +3022,43 @@ fn mouseRefreshLinks(
                 .mouse_over_link,
                 link,
             );
+        } else {
+            _ = try self.rt_app.performAction(
+                .{ .surface = self },
+                .mouse_over_link,
+                .{ .url = "" },
+            );
         }
 
         try self.queueRender();
         return;
     }
 
-    // No link under the pointer for the renderer to light up either, so a
-    // later modifier press need not redraw (`modsChangeIsDrawn`).
-    self.renderer_state.mouse.point = null;
+    try self.clearLinkHover(over_link);
+}
 
-    // No link, if we're previously over a link then we need to clear
-    // the over-link apprt state.
-    if (over_link) {
-        _ = try self.rt_app.performAction(
-            .{ .surface = self },
-            .mouse_shape,
-            self.io.terminal.mouse_shape,
-        );
-        _ = try self.rt_app.performAction(
-            .{ .surface = self },
-            .mouse_over_link,
-            .{ .url = "" },
-        );
-        try self.queueRender();
-        return;
-    }
+fn canHoverLinks(self: *const Surface) bool {
+    return self.io.terminal.flags.mouse_event == .none or
+        (self.mouse.mods.shift and !self.mouseShiftCapture(false));
+}
+
+fn clearLinkHover(self: *Surface, over_link: bool) !void {
+    self.mouse.over_link = false;
+    self.renderer_state.mouse.point = null;
+    if (!over_link) return;
+
+    self.renderer_state.terminal.screens.active.dirty.hyperlink_hover = true;
+    _ = try self.rt_app.performAction(
+        .{ .surface = self },
+        .mouse_over_link,
+        .{ .url = "" },
+    );
+    _ = try self.rt_app.performAction(
+        .{ .surface = self },
+        .mouse_shape,
+        self.io.terminal.mouse_shape,
+    );
+    try self.queueRender();
 }
 
 /// Called when our renderer health state changes.
@@ -3098,6 +3150,9 @@ pub fn updateConfig(
     };
     self.config.deinit();
     self.config = derived;
+    // Recheck even a cached miss with the final cell size. If the font
+    // update fails, the new link rules still apply to the old grid.
+    defer if (self.mouse.over_link or self.mouse.link_point != null) self.refreshCurrentLink();
 
     if (progressReportForConfigTransition(
         had_progress_style,
@@ -4886,40 +4941,12 @@ pub fn keyCallback(
         // Update our modifiers, this will update mouse mods too
         self.modsChanged(event.mods);
 
-        // We only refresh links if
-        // 1. mouse reporting is off
-        // OR
-        // 2. mouse reporting is on and we are not reporting shift to the terminal
-        if (self.io.terminal.flags.mouse_event == .none or
-            (self.mouse.mods.shift and !self.mouseShiftCapture(false)))
-        {
-            // Refresh our link state
-            const pos = self.rt_surface.getCursorPos() catch break :mouse_mods;
-            self.renderer_state.lockDemand();
-            defer self.renderer_state.unlockDemand();
-            self.mouseRefreshLinks(
-                pos,
-                self.posToViewport(pos.x, pos.y),
-                self.mouse.over_link,
-            ) catch |err| {
-                log.warn("failed to refresh links err={}", .{err});
-                break :mouse_mods;
-            };
-        } else if (self.io.terminal.flags.mouse_event != .none and !self.mouse.mods.shift) {
-            // If we have mouse reports on and we don't have shift pressed, we reset state
-            _ = try self.rt_app.performAction(
-                .{ .surface = self },
-                .mouse_shape,
-                self.io.terminal.mouse_shape,
-            );
-            _ = try self.rt_app.performAction(
-                .{ .surface = self },
-                .mouse_over_link,
-                .{ .url = "" },
-            );
-            // Nothing here changes a frame; `modsChanged` redrew if the
-            // new mods do.
-        }
+        const pos = self.rt_surface.getCursorPos() catch break :mouse_mods;
+        self.renderer_state.lockDemand();
+        defer self.renderer_state.unlockDemand();
+        self.mouseRefreshLinks(pos, self.posToViewport(pos.x, pos.y), self.mouse.over_link) catch |err| {
+            log.warn("failed to refresh links err={}", .{err});
+        };
     }
 
     // Process the cursor state logic. This will update the cursor shape if
@@ -7766,24 +7793,9 @@ pub fn cursorPosCallback(
         try self.queueRender();
     }
 
-    // Handle link hovering
-    // We refresh links when
-    // 1. we were previously over a link
-    // OR
-    // 2. the cursor position has changed (either we have no previous state, or the state has
-    //    changed)
-    // AND
-    // 1. mouse reporting is off
-    // OR
-    // 2. mouse reporting is on and we are not reporting shift to the terminal
-    if ((over_link or
-        self.mouse.link_point == null or
-        (self.mouse.link_point != null and !self.mouse.link_point.?.eql(pos_vp))) and
-        (self.io.terminal.flags.mouse_event == .none or
-            (self.mouse.mods.shift and !self.mouseShiftCapture(false))))
-    {
-        // If we were previously over a link, we always update. We do this so that if the text
-        // changed underneath us, even if the mouse didn't move, we update the URL hints and state
+    // Recheck a hovered link even in the same cell, since its target
+    // may have changed under the pointer.
+    if (over_link or self.mouse.link_point == null or !self.mouse.link_point.?.eql(pos_vp)) {
         try self.mouseRefreshLinks(pos, pos_vp, over_link);
     }
 
