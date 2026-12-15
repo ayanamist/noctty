@@ -1045,7 +1045,7 @@ pub const App = struct {
     os_build: u32 = 0,
     /// Top-level switch for the integrated-titlebar path
     /// (`WM_NCCALCSIZE` / `WM_NCHITTEST` state machine). Derived
-    /// from the Win11 build floor via `shouldUseIntegratedTitlebar`;
+    /// from the Win10 22H2 build floor via `shouldUseIntegratedTitlebar`;
     /// false keeps the stock non-client caption path.
     use_integrated_titlebar: bool = false,
     /// Last applied `window-show-tab-bar` visibility. Only

@@ -10038,7 +10038,7 @@ pub const Host = struct {
 
     pub fn tabsFlushWithTop(self: *const Host) bool {
         const hwnd = self.hwnd orelse return false;
-        return self.app.os_build >= c.OS_BUILD_WIN11_21H2 and
+        return self.app.os_build >= c.OS_BUILD_WIN10_22H2 and
             !self.quick_terminal and self.shouldShowTabBar() and
             (self.top_level.isFullscreen() or ((self.usingIntegratedTitlebar() or self.clientCaptionHeight() == 0) and
                 sys.IsZoomed(hwnd) != 0));
