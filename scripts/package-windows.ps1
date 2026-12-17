@@ -799,9 +799,11 @@ try {
     # Check both the display string and numeric fields, including the zero
     # fourth component, before producing any release artifacts.
     $stagedVersion = (Get-Item -LiteralPath (Join-Path $portableRoot "noctty.exe")).VersionInfo
+    # Fork builds keep the describe suffix only in the display string.
+    $expectedNumericVersion = $Version -creplace '-[0-9]+-g[0-9a-f]{12}$', ''
     $numericVersion = "$($stagedVersion.FileMajorPart).$($stagedVersion.FileMinorPart).$($stagedVersion.FileBuildPart)"
-    if ($stagedVersion.FileVersion -cne $Version -or $numericVersion -cne $Version -or $stagedVersion.FilePrivatePart -ne 0) {
-        throw "Staged noctty.exe version mismatch: expected '$Version' ($Version.0), got '$($stagedVersion.FileVersion)' ($numericVersion.$($stagedVersion.FilePrivatePart))."
+    if ($stagedVersion.FileVersion -cne $Version -or $numericVersion -cne $expectedNumericVersion -or $stagedVersion.FilePrivatePart -ne 0) {
+        throw "Staged noctty.exe version mismatch: expected '$Version' ($expectedNumericVersion.0), got '$($stagedVersion.FileVersion)' ($numericVersion.$($stagedVersion.FilePrivatePart))."
     }
 
     $conptyStaged = Install-ConPtyRedist `
