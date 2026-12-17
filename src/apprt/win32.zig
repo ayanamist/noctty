@@ -635,7 +635,7 @@ const windowData = child_window.windowData;
 const RTL_OSVERSIONINFOW = sys.RTL_OSVERSIONINFOW;
 
 /// Probe the Windows build number once; cache on `App.os_build`. Build
-/// 22000+ is Win11 (integrated titlebar / Snap Layouts); 22621+ supports
+/// 19045+ enables the integrated titlebar; 22000+ is Win11 (Snap Layouts); 22621+ supports
 /// `DWMWA_SYSTEMBACKDROP_TYPE`. Failure returns 0 so downstream gates
 /// fall through to Win10 behaviour (the safe default).
 pub fn probeWindowsBuild() u32 {
@@ -656,7 +656,7 @@ pub fn shouldUseIntegratedTitlebar(
     os_build: u32,
     show_tab_bar: configpkg.Config.WindowShowTabBar,
 ) bool {
-    return os_build >= c.OS_BUILD_WIN11_21H2 and show_tab_bar != .never;
+    return os_build >= c.OS_BUILD_WIN10_22H2 and show_tab_bar != .never;
 }
 
 pub const undecoratedKeepsFrame = window_state.undecoratedKeepsFrame;
@@ -13059,7 +13059,7 @@ pub fn hostWindowProc(hwnd: HWND, msg: UINT, wParam: WPARAM, lParam: LPARAM) cal
         },
         c.WM_ERASEBKGND => return 1,
         // Integrated-titlebar non-client handlers. All gated on the
-        // host actively using the integrated titlebar (Win11 build /
+        // host actively using the integrated titlebar (supported build /
         // config gate + visible tab/caption row); otherwise they fall
         // through to DefWindowProcW and the system paints its default
         // caption.
@@ -24370,11 +24370,14 @@ test "win32 surfaceWindowStyle clips sibling repaints" {
     try std.testing.expect((style & c.WS_CHILD) != 0);
 }
 
-test "win32 shouldUseIntegratedTitlebar gates on Win11 build floor" {
+test "win32 shouldUseIntegratedTitlebar gates on Win10 22H2 build floor" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
 
     try std.testing.expect(!shouldUseIntegratedTitlebar(0, .auto));
-    try std.testing.expect(!shouldUseIntegratedTitlebar(21_999, .auto));
+    try std.testing.expect(!shouldUseIntegratedTitlebar(19_044, .auto));
+    try std.testing.expect(shouldUseIntegratedTitlebar(19_045, .auto));
+    try std.testing.expect(shouldUseIntegratedTitlebar(19_045, .always));
+    try std.testing.expect(!shouldUseIntegratedTitlebar(19_045, .never));
     try std.testing.expect(shouldUseIntegratedTitlebar(22_000, .auto));
     try std.testing.expect(shouldUseIntegratedTitlebar(c.OS_BUILD_WIN11_22H2, .always));
     try std.testing.expect(!shouldUseIntegratedTitlebar(c.OS_BUILD_WIN11_22H2, .never));
@@ -24642,7 +24645,9 @@ fn testTabGapHost(decorated: bool) !void {
             const action_y = origin.y + @divTrunc(action_rect.top + action_rect.bottom, 2);
             try std.testing.expectEqual(@as(LRESULT, c.HTCLIENT), testHitTest(action, action_x, action_y));
             try std.testing.expectEqual(@as(LRESULT, c.HTCAPTION), testHitTest(hwnd, action_x, origin.y));
-            app.os_build = 19045;
+            app.os_build = c.OS_BUILD_WIN10_22H2;
+            try std.testing.expectEqual(decorated, host.tabsFlushWithTop());
+            app.os_build = 19044;
             try std.testing.expect(!host.tabsFlushWithTop());
             app.os_build = c.OS_BUILD_WIN11_21H2;
             host.quick_terminal = true;
@@ -24682,8 +24687,10 @@ fn testTabGapHost(decorated: bool) !void {
         }
         host.active_tab = 1;
     }
-    // Windows 10 and quick-terminal branches retain their restored shape.
-    app.os_build = 19045;
+    // Older Windows 10 builds and quick terminals retain their restored shape.
+    app.os_build = c.OS_BUILD_WIN10_22H2;
+    try std.testing.expect(!host.tabsFlushWithTop());
+    app.os_build = 19044;
     try std.testing.expect(!host.tabsFlushWithTop());
     app.os_build = c.OS_BUILD_WIN11_21H2;
     host.quick_terminal = true;
@@ -24695,7 +24702,9 @@ fn testTabGapHost(decorated: bool) !void {
     host.quick_terminal = true;
     try std.testing.expect(!host.tabsFlushWithTop());
     host.quick_terminal = false;
-    app.os_build = 19045;
+    app.os_build = c.OS_BUILD_WIN10_22H2;
+    try std.testing.expect(host.tabsFlushWithTop());
+    app.os_build = 19044;
     try std.testing.expect(!host.tabsFlushWithTop());
     app.os_build = c.OS_BUILD_WIN11_21H2;
     host.top_level.fullscreen = null;
